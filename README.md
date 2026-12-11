@@ -1,149 +1,106 @@
-# 🧲 Torrenting Stack in a Proxmox LXC  
-(VPN-protected P2P traffic + Tailscale remote access)
+# Torrenting stack in a Proxmox LXC
 
-These instructions help you spin up **Gluetun (VPN), qBittorrent, Radarr, Sonarr, Prowlarr** and **Portainer** in an *unprivileged* Ubuntu LXC. Knowledge of Proxmox, Docker, Portainer, *arr tools (Prowlarr, Sonarr, Radarr etc) and Tailscale is required.
+VPN-isolated qBittorrent with Portainer, Radarr, Sonarr, Prowlarr, Seerr, Bazarr and FlareSolverr. Tailscale provides optional remote management. Use only for content you have permission to download or share.
 
-Replace the **bold‐caps placeholders** with values that suit **your** LAN, storage path and VPN provider.
+Updated 11 December 2026 from a running deployment. All credentials, private addresses and device identifiers have been omitted.
 
-## 🎯 What This Does
+## Architecture
 
-This setup creates a **completely isolated torrenting environment** that:
+- Proxmox VE → Debian 12 LXC → Docker Engine / Compose → Portainer.
+- qBittorrent shares Gluetun's network namespace; its Web UI is published by Gluetun.
+- Management services use a separate Docker bridge called `mynetwork` and normal internet routing.
+- A single host bind mount appears as `/shared_data` throughout the download and media services, enabling hardlinks where supported.
+- Portainer and Tailscale run separately from the application stack.
 
-- **🔒 Routes ALL P2P traffic through a VPN** - Your ISP never sees torrent traffic
-- **🏠 Keeps management traffic on your LAN** - Web UIs accessible locally without VPN
-- **🌐 Provides secure remote access** - Tailscale lets you manage from anywhere
-- **📁 Shares storage with your host** - Downloads go directly to your NAS/server storage
-- **🐳 Runs everything in Docker** - Easy updates, backups, and management
+## 1. Create the LXC
 
-### How It Works
+The reference deployment uses 4 vCPUs, 4096 MiB RAM, 512 MiB swap, an 80 GiB root disk, Debian 12, nesting and automatic boot. Choose your own CT ID, storage pool, bridge, LAN IP and gateway. The existing deployment is **privileged**, not unprivileged. This is a compatibility choice, not a security recommendation: privileged containers and root-running Docker workloads weaken host isolation. Prefer an unprivileged LXC or VM if your configuration supports it; UID/GID mapping must then be adjusted.
 
-1. **Gluetun** creates a VPN tunnel and acts as a network gateway
-2. **qBittorrent** runs entirely through Gluetun's network (VPN-only)
-3. **Radarr/Sonarr/Prowlarr** connect to qBittorrent and manage downloads
-4. **All apps** share the same storage directory for seamless file access
-5. **Tailscale** provides encrypted remote access without exposing ports
-6. **Portainer** gives you a web interface to manage all containers
-
-The genius is that **only P2P traffic goes through the VPN** - everything else uses your normal internet connection for speed and reliability.
-
----
-
-## 📋 Variable cheat-sheet
-
-| Placeholder | Example | Description |
-|-------------|---------|-------------|
-| **`<VMID>`** | `105` | Proxmox CT ID you create |
-| **`<LAN_GW>`** | `192.168.8.1` | Your router's gateway IP |
-| **`<CT_IP>`** | `192.168.8.199` | Static IP you assign to the container |
-| **`<SUBNET>`** | `24` | CIDR mask (e.g. 24 = 255.255.255.0) |
-| **`<MAC_ADDR>`** | `BC:24:11:1A:D8:08` | MAC address for the container (optional) |
-| **`<SHARE_PATH>`** | `/mnt/shared_data` | Host directory you want the stack to use |
-| **`<VPN_PRIV_KEY>`** | `<redacted>` | Your WireGuard private key |
-| **`<VPN_ADDRESSES>`** | `10.14.0.2/16` | Your VPN client IP addresses |
-| **`<VPN_SERVER>`** | `au-mel.prod.surfshark.com` | VPN exit server hostname |
-| **`<TZ>`** | `Australia/Melbourne` | Time-zone for logs & cron |
-
----
-
-## 🔧 Host Setup (Proxmox)
-
-### 1. Create a shared group for `<SHARE_PATH>`
-
-```bash
-sudo groupadd -g 101000 shared_data
-sudo mkdir -p <SHARE_PATH>
-sudo chown -R root:shared_data <SHARE_PATH>
-sudo chmod 2770 <SHARE_PATH>
-```
-
-### 2. Allow `/dev/net/tun` and bind mounts for the unprivileged LXC
-
-Edit **`/etc/pve/lxc/<VMID>.conf`**:
+On the Proxmox host, create the container through the UI using a Debian 12 template. Enable nesting and configure the following settings (example fragment, not a complete CT configuration):
 
 ```conf
-arch: amd64
-cores: 2
+cores: 4
 memory: 4096
 swap: 512
-hostname: torrenting
-ostype: ubuntu
-rootfs: local-zfs:subvol-<VMID>-disk-0,size=32G
-unprivileged: 1
 onboot: 1
 features: nesting=1
-nameserver: 1.1.1.1
-net0: name=eth0,bridge=vmbr0,gw=<LAN_GW>,ip=<CT_IP>/<SUBNET>,firewall=1,hwaddr=<MAC_ADDR>
-
-# shared storage + VPN tunnel
-lxc.mount.entry = <SHARE_PATH> shared_data none bind,create=dir
-lxc.mount.entry = /dev/net/tun   dev/net/tun none bind,create=file
-lxc.mount.entry: /dev/net dev/net none bind,create=file
-lxc.cgroup2.devices.allow = c 10:200 rwm
-lxc.cgroup.devices.allow  = a
-```
----
-
-## 🐧 Inside the Container
-
-### 3. Match UID/GID mapping
-
-```bash
-groupadd -g 1000 shared_data
-usermod -aG shared_data $USER    # $USER is usually "root" inside an unprivileged LXC
+mp0: /mnt/shared_data,mp=/shared_data
+lxc.cgroup2.devices.allow: c 10:200 rwm
+lxc.mount.entry: /dev/net/tun dev/net/tun none bind,create=file
 ```
 
-UID 1000 / GID 1000 in the container map to UID 101000 / GID 101000 on the host, giving the stack write access to `<SHARE_PATH>`.
+Ensure /dev/net/tun exists on the host (load the tun module if necessary). Stop the CT before editing its configuration and restart it afterwards. The live CT also has an unconfined AppArmor profile, unrestricted device access and legacy USB passthrough entries; these are deliberately not reproduced as defaults. If Docker is blocked by LXC security policy, diagnose the specific restriction rather than granting blanket access. The reference configuration was not tested on a freshly created hardened CT.
 
-### 4. Install Docker Engine **and** the Compose plugin
+### Shared storage
+
+For a **new, empty** media directory on a privileged CT, the live storage convention is UID 0, GID 3000 and setgid directories:
 
 ```bash
-apt update && apt install -y ca-certificates curl gnupg lsb-release
+install -d -o 0 -g 3000 -m 2775 /mnt/shared_data
+install -d -o 0 -g 3000 -m 2775 /mnt/shared_data/{Downloads,Movies,Shows}
+```
 
-# Docker repo
-install -m 0755 -d /etc/apt/keyrings
-curl -fsSL https://download.docker.com/linux/ubuntu/gpg |
-  gpg --dearmor -o /etc/apt/keyrings/docker.gpg
+Run this on the Proxmox host using Bash. Do not recursively change ownership of existing media without checking other consumers (e.g. Jellyfin). A non-root deployment should use an appropriate non-root PUID and mapped PGID instead. Ensure all media applications can read and write their required paths.
 
-echo \
-  "deb [arch=$(dpkg --print-architecture) signed-by=/etc/apt/keyrings/docker.gpg] \
-  https://download.docker.com/linux/ubuntu $(lsb_release -cs) stable" \
-  | tee /etc/apt/sources.list.d/docker.list >/dev/null
+## 2. Install Docker inside Debian
 
+Run as root inside the CT:
+
+```bash
 apt update
-apt install -y docker-ce docker-ce-cli containerd.io \
-               docker-buildx-plugin docker-compose-plugin
+apt install -y ca-certificates curl
+install -m 0755 -d /etc/apt/keyrings
+curl -fsSL https://download.docker.com/linux/debian/gpg -o /etc/apt/keyrings/docker.asc
+chmod a+r /etc/apt/keyrings/docker.asc
+. /etc/os-release
+echo "deb [arch=$(dpkg --print-architecture) signed-by=/etc/apt/keyrings/docker.asc] https://download.docker.com/linux/debian $VERSION_CODENAME stable" > /etc/apt/sources.list.d/docker.list
+apt update
+apt install -y docker-ce docker-ce-cli containerd.io docker-buildx-plugin docker-compose-plugin
 systemctl enable --now docker
+docker compose version
 ```
 
-### 5. Install Portainer for a web‑UI
+Reference runtime: Docker 29.2.0 and Compose 2.40.2. Versions and image tags may change; test upgrades and pin versions/digests for reproducibility.
+
+## 3. Install Portainer
 
 ```bash
 docker volume create portainer_data
-docker run -d \
-  --name portainer \
-  --restart=unless-stopped \
-  -p 9000:9000 -p 9443:9443 \
+docker run -d --name portainer --restart=always \
+  -p 8000:8000 -p 9443:9443 \
   -v /var/run/docker.sock:/var/run/docker.sock \
   -v portainer_data:/data \
-  portainer/portainer-ce:latest
+  portainer/portainer-ce:lts
 ```
 
-Open **`https://<CT_IP>:9443`** (or `http://<CT_IP>:9000`) to finish the Portainer wizard.
+Open `https://<CT_IP>:9443` and create your administrator account. Port 8000 is used for Edge Agent connectivity and may be omitted if unused. Docker socket access grants extensive control over Docker; restrict Portainer to trusted management clients.
 
-### 6. Install and connect Tailscale
+## 4. Optional Tailscale
 
 ```bash
 curl -fsSL https://tailscale.com/install.sh | sh
 systemctl enable --now tailscaled
-tailscale up --hostname=torrenting --ssh
+tailscale up
 ```
 
----
+Authenticate with your own account. Use your own MagicDNS hostname or Tailscale address. Restrict access with tailnet policy and LAN firewall rules; do not forward management ports from the public internet. Tailscale does not replace Gluetun's VPN for peer traffic.
 
-## 🐳 Portainer Stack Compose file
+## 5. Deploy the Portainer stack
+
+In Portainer, select **Stacks → Add stack**, name it `torrenting`, and paste the Compose configuration below. Add the following environment variables in the Portainer stack editor (never commit their values):
+
+| Variable | Value |
+|---|---|
+| TZ | e.g. Australia/Melbourne |
+| VPN_PRIVATE_KEY | Your WireGuard private key |
+| VPN_ADDRESSES | Your provider-assigned WireGuard address/CIDR |
+| VPN_SERVER | Your chosen Surfshark server hostname |
+
+The reference uses Surfshark WireGuard; adapt Gluetun settings for other providers. Secrets supplied as environment variables are visible to Docker administrators. Protect Portainer backups and Docker access.
+
+Create the external volume before first deployment (`docker volume create torrenting_seerr-config`). The external volume preserves Seerr data separately from the stack lifecycle. For migrations, verify the existing volume name before proceeding.
 
 ```yaml
-name: torrenting-stack
 services:
   gluetun:
     image: qmcgaw/gluetun:latest
@@ -152,18 +109,18 @@ services:
       - NET_ADMIN
     devices:
       - /dev/net/tun
-    environment: # Use your own VPN settings
-      - TZ=<TZ>
-      - VPN_SERVICE_PROVIDER=surfshark
-      - VPN_TYPE=wireguard
-      - WIREGUARD_PRIVATE_KEY=<VPN_PRIV_KEY>
-      - WIREGUARD_ADDRESSES=<VPN_ADDRESSES>
-      - SERVER_HOSTNAMES=<VPN_SERVER>
-      - DNS=162.252.172.57,149.154.159.92
+    environment:
+      TZ: ${TZ:-Australia/Melbourne}
+      VPN_SERVICE_PROVIDER: surfshark
+      VPN_TYPE: wireguard
+      WIREGUARD_PRIVATE_KEY: ${VPN_PRIVATE_KEY:?required}
+      WIREGUARD_ADDRESSES: ${VPN_ADDRESSES:?required}
+      SERVER_HOSTNAMES: ${VPN_SERVER:?required}
+      DNS: "162.252.172.57,149.154.159.92"
+    ports:
+      - "5080:5080"
     volumes:
       - gluetun-config:/gluetun
-    ports:
-      - 5080:5080   # qBittorrent Web UI (tunnelled)
     restart: unless-stopped
 
   qbittorrent:
@@ -171,13 +128,13 @@ services:
     container_name: qbittorrent
     network_mode: "service:gluetun"
     environment:
-      - PUID=1000
-      - PGID=1000
-      - TZ=<TZ>
-      - WEBUI_PORT=5080
+      PUID: "0"
+      PGID: "3000"
+      TZ: ${TZ:-Australia/Melbourne}
+      WEBUI_PORT: "5080"
     volumes:
       - qbittorrent-config:/config
-      - <SHARE_PATH>:/shared_data:rw
+      - /shared_data:/shared_data:rw
     depends_on:
       - gluetun
     restart: unless-stopped
@@ -185,87 +142,153 @@ services:
   radarr:
     image: lscr.io/linuxserver/radarr:latest
     container_name: radarr
+    networks:
+      - mynetwork
     environment:
-      - PUID=1000
-      - PGID=1000
-      - TZ=<TZ>
+      PUID: "0"
+      PGID: "3000"
+      TZ: ${TZ:-Australia/Melbourne}
+    ports:
+      - "7878:7878"
     volumes:
       - radarr-config:/config
-      - <SHARE_PATH>:/shared_data:rw
-    ports:
-      - 7878:7878
+      - /shared_data:/shared_data:rw
     restart: unless-stopped
 
   sonarr:
     image: lscr.io/linuxserver/sonarr:latest
     container_name: sonarr
+    networks:
+      - mynetwork
     environment:
-      - PUID=1000
-      - PGID=1000
-      - TZ=<TZ>
+      PUID: "0"
+      PGID: "3000"
+      TZ: ${TZ:-Australia/Melbourne}
+    ports:
+      - "8989:8989"
     volumes:
       - sonarr-config:/config
-      - <SHARE_PATH>:/shared_data:rw
-    ports:
-      - 8989:8989
+      - /shared_data:/shared_data:rw
     restart: unless-stopped
 
   prowlarr:
     image: lscr.io/linuxserver/prowlarr:latest
     container_name: prowlarr
+    networks:
+      - mynetwork
     environment:
-      - PUID=1000
-      - PGID=1000
-      - TZ=<TZ>
+      PUID: "0"
+      PGID: "3000"
+      TZ: ${TZ:-Australia/Melbourne}
+    ports:
+      - "9696:9696"
     volumes:
       - prowlarr-config:/config
-      - <SHARE_PATH>:/shared_data:rw
+      - /shared_data:/shared_data:rw
+    restart: unless-stopped
+
+  bazarr:
+    image: lscr.io/linuxserver/bazarr:latest
+    container_name: bazarr
+    networks:
+      - mynetwork
+    environment:
+      PUID: "0"
+      PGID: "3000"
+      TZ: ${TZ:-Australia/Melbourne}
     ports:
-      - 9696:9696
+      - "6767:6767"
+    volumes:
+      - bazarr-config:/config
+      - /shared_data:/shared_data:rw
+    restart: unless-stopped
+
+  seerr:
+    image: ghcr.io/seerr-team/seerr:latest
+    container_name: seerr
+    init: true
+    networks:
+      mynetwork:
+        aliases:
+          - jellyseerr
+    environment:
+      LOG_LEVEL: info
+      TZ: ${TZ:-Australia/Melbourne}
+    ports:
+      - "5055:5055"
+    volumes:
+      - seerr-config:/app/config
+    restart: unless-stopped
+
+  flaresolverr:
+    image: ghcr.io/flaresolverr/flaresolverr:latest
+    container_name: flaresolverr
+    networks:
+      - mynetwork
+    environment:
+      LOG_LEVEL: info
+      TZ: ${TZ:-Australia/Melbourne}
+    ports:
+      - "8191:8191"
     restart: unless-stopped
 
 volumes:
+  seerr-config:
+    external: true
+    name: torrenting_seerr-config
   radarr-config:
   sonarr-config:
   prowlarr-config:
   qbittorrent-config:
   gluetun-config:
+  bazarr-config:
+
+networks:
+  mynetwork:
+    external: false
 ```
 
----
+The unused legacy jellyseerr volume declaration was omitted from this example; existing volumes are not deleted. The published ports bind broadly by default, as in the reference deployment. Restrict access using host/CT firewall rules and tailnet policy.
 
-## 🎮 Post-Setup Configuration
+## 6. Configure the applications
 
-### Configure qBittorrent for VPN-only traffic
+| Service | Address |
+|---|---|
+| Portainer | https://<CT_IP>:9443 |
+| qBittorrent | http://<CT_IP>:5080 |
+| Radarr | http://<CT_IP>:7878 |
+| Sonarr | http://<CT_IP>:8989 |
+| Prowlarr | http://<CT_IP>:9696 |
+| Seerr | http://<CT_IP>:5055 |
+| FlareSolverr | http://<CT_IP>:8191 |
+| Bazarr | http://<CT_IP>:6767 |
 
-Once the stack is running, you **must** configure qBittorrent to use only the VPN interface:
+- qBittorrent: change the initial Web UI password; in Advanced settings bind **Network interface** to `tun0` (verify the interface actually exists first). Set default save path to `/shared_data/Downloads`. If using incomplete downloads, choose a path under that same bind mount, not an unmapped container directory. Do not expose the Web UI publicly or disable authentication.
+- Radarr/Sonarr: use `<CT_IP>` and port 5080 for qBittorrent, with its Web UI credentials. Gluetun is on the default network and the *arr services are on mynetwork, so its service name does not resolve directly from them. Choose distinct download categories and root folders `/shared_data/Movies` and `/shared_data/Shows`. Enable completed download handling and hardlinks if appropriate.
+- Prowlarr: add your own permitted indexers and connect Radarr at `http://radarr:7878` and Sonarr at `http://sonarr:8989` using their own API keys. Configure FlareSolverr at `http://flaresolverr:8191` only where required and permitted.
+- Seerr: connect your media server using its own address and authentication, then Radarr and Sonarr via their Docker service names and API keys.
+- Bazarr: connect to Radarr and Sonarr via their service names, select subtitle providers, and use the same media paths.
 
-1. **Access qBittorrent** at `http://<CT_IP>:5080`
-2. **Login** with default credentials: `admin` / `adminadmin`
-3. **Go to Settings** → **Advanced** → **Network Interface**
-4. **Set Network Interface** to `tun0` (this forces all P2P traffic through the VPN)
-5. **Save** and restart qBittorrent
+## 7. Verify isolation and persistence
 
-⚠️ **CRITICAL**: Without setting the interface to `tun0`, torrents may leak through your regular internet connection!
+```bash
+docker ps
+docker logs --tail 50 gluetun
+docker exec gluetun ip -brief link
+docker inspect qbittorrent --format '{{.HostConfig.NetworkMode}}'
+docker inspect gluetun --format '{{.Id}}'
+docker exec qbittorrent curl -fsS https://api.ipify.org
+curl -fsS https://api.ipify.org
+```
 
-### Access your services
+Check that the namespace ID matches Gluetun, the tunnel is up and the qBittorrent public IP is the expected VPN exit rather than the CT's normal public IP. If curl is unavailable in qBittorrent, use an equivalent diagnostic within its network namespace. These checks alone do not prove leak protection: test loss of the VPN connection in a controlled maintenance window with downloads paused, verifying that peer traffic cannot escape. Gluetun's firewall and qBittorrent's interface binding provide separate safeguards. A VPN does not guarantee anonymity. After recreating Gluetun, recreate qBittorrent if necessary so it joins the new namespace. Verify after reboot and after image updates.
 
-- **qBittorrent**: `http://<CT_IP>:5080` (VPN-protected torrenting)
-- **Radarr**: `http://<CT_IP>:7878` (Movie management)
-- **Sonarr**: `http://<CT_IP>:8989` (TV show management)  
-- **Prowlarr**: `http://<CT_IP>:9696` (Indexer management)
-- **Portainer**: `https://<CT_IP>:9443` (Container management)
+## 8. Maintenance and backups
 
----
+Use Portainer to manage and update the stack. Back up Portainer data, application configuration volumes and the LXC. Proxmox bind-mounted media is not included in ordinary CT backups; back up shared data separately. Protect backups containing VPN credentials, application credentials or API tokens. Avoid deleting volumes during updates. Verify the tunnel and application connectivity after each change.
 
-## ✅ Summary
+### Optional separate services
 
-| Component / Path | Host UID/GID ↔ LXC UID/GID | Notes |
-| --- | --- | --- |
-| `<SHARE_PATH>` | 101000 ↔ 1000 | Group `shared_data`; perms `2770` (setgid). |
-| **Docker Engine + Compose** | –   | Installed from Docker repo; `docker compose` CLI available. |
-| **Portainer** | –   | Web UI (ports 9000 / 9443); data in `portainer_data`. |
-| **Gluetun VPN** | needs `/dev/net/tun` & `CAP_NET_ADMIN` | Provides network namespace for the stack. |
-| **Torrenting Apps** | run as UID/GID 1000 | qBittorrent, Radarr, Sonarr, Prowlarr all bind‑mount `/shared_data`. |
-| **Tailscale** | –   | `tailscale up --ssh` for Tailnet & secure SSH. |
-| **LXC Type** | unprivileged | `nesting=1`; custom cgroup & mount entries for TUN and shared storage. |
+The reference host also runs an experimental Cinephage 0.18.1 deployment on port 3000, outside the Portainer torrenting stack. It is not required and is intentionally not included in this Compose file.
+
+This guide reproduces the observed main stack layout with sanitised variables and safer setup guidance. It does not include personal application databases, API keys, indexer lists, media inventories or Tailscale configuration. A fresh installation has not been executed as part of this documentation update.
